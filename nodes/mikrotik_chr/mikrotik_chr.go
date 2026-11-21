@@ -24,6 +24,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
+
+	"github.com/containernetworking/plugins/pkg/ns"
+	"github.com/vishvananda/netlink"
 
 	clabconstants "github.com/srl-labs/containerlab/constants"
 	clabnodes "github.com/srl-labs/containerlab/nodes"
@@ -220,6 +225,103 @@ func (n *mikrotikCHR) PreDeploy(ctx context.Context, params *clabnodes.PreDeploy
 	dst := filepath.Join(n.Cfg.LabDir, launcherFName)
 	if err := os.WriteFile(dst, launcherScript, clabconstants.PermissionsFileDefault); err != nil {
 		return fmt.Errorf("node %q: failed to write %s: %w", n.Cfg.ShortName, dst, err)
+	}
+
+	return nil
+}
+
+// PostDeploy passes every frame between each linked data interface and its QEMU tap with
+// tc mirred, in both directions. The launcher bridges ethN and tapN, and a Linux bridge
+// never forwards LACP or STP frames (01:80:c2:00:00:0x), so bonds and spanning tree
+// toward RouterOS would fail. tc ingress runs before the bridge: the bridge stays as the
+// launcher built it and no longer sees data frames.
+func (n *mikrotikCHR) PostDeploy(ctx context.Context, _ *clabnodes.PostDeployParams) error {
+	wait := time.Duration(envSeconds(n.Cfg.Env, "CHR_INTF_WAIT", defaultIntfWait)+startPeriodSlack) * time.Second
+	deadline := time.Now().Add(wait)
+
+	return n.ExecFunction(ctx, func(_ ns.NetNS) error {
+		for _, ep := range n.Endpoints {
+			eth := ep.GetIfaceName()
+			tap := "tap" + strings.TrimPrefix(eth, "eth")
+
+			tapLink, err := waitForLink(ctx, tap, deadline)
+			if err != nil {
+				return fmt.Errorf("node %q: %w", n.Cfg.ShortName, err)
+			}
+			ethLink, err := netlink.LinkByName(eth)
+			if err != nil {
+				return fmt.Errorf("node %q: interface %s: %w", n.Cfg.ShortName, eth, err)
+			}
+			if err := redirectIngress(ethLink, tapLink); err != nil {
+				return fmt.Errorf("node %q: redirect %s to %s: %w", n.Cfg.ShortName, eth, tap, err)
+			}
+			if err := redirectIngress(tapLink, ethLink); err != nil {
+				return fmt.Errorf("node %q: redirect %s to %s: %w", n.Cfg.ShortName, tap, eth, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+// waitForLink waits until the launcher has created the named interface.
+func waitForLink(ctx context.Context, name string, deadline time.Time) (netlink.Link, error) {
+	for {
+		link, err := netlink.LinkByName(name)
+		if err == nil {
+			return link, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("interface %s not created by the launcher: %w", name, err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// redirectIngress replaces the ingress qdisc of from with one that redirects every frame
+// to the egress of to: tc qdisc add dev FROM ingress; tc filter add dev FROM parent ffff:
+// protocol all u32 match u32 0 0 action mirred egress redirect dev TO. A u32 filter is
+// used because some kernels (OrbStack) ship without the matchall classifier.
+func redirectIngress(from, to netlink.Link) error {
+	qdisc := &netlink.Ingress{
+		QdiscAttrs: netlink.QdiscAttrs{
+			LinkIndex: from.Attrs().Index,
+			Handle:    netlink.MakeHandle(0xffff, 0),
+			Parent:    netlink.HANDLE_INGRESS,
+		},
+	}
+	if err := netlink.QdiscDel(qdisc); err != nil && !errors.Is(err, syscall.EINVAL) &&
+		!errors.Is(err, syscall.ENOENT) {
+		return fmt.Errorf("delete ingress qdisc: %w", err)
+	}
+	if err := netlink.QdiscAdd(qdisc); err != nil {
+		return fmt.Errorf("add ingress qdisc: %w", err)
+	}
+
+	filter := &netlink.U32{
+		FilterAttrs: netlink.FilterAttrs{
+			LinkIndex: from.Attrs().Index,
+			Parent:    netlink.MakeHandle(0xffff, 0),
+			Protocol:  syscall.ETH_P_ALL,
+		},
+		Sel: &netlink.TcU32Sel{
+			Keys:  []netlink.TcU32Key{{Mask: 0, Val: 0}},
+			Flags: netlink.TC_U32_TERMINAL,
+		},
+		Actions: []netlink.Action{
+			&netlink.MirredAction{
+				ActionAttrs:  netlink.ActionAttrs{Action: netlink.TC_ACT_STOLEN},
+				MirredAction: netlink.TCA_EGRESS_REDIR,
+				Ifindex:      to.Attrs().Index,
+			},
+		},
+	}
+	if err := netlink.FilterAdd(filter); err != nil {
+		return fmt.Errorf("add mirred filter: %w", err)
 	}
 
 	return nil
