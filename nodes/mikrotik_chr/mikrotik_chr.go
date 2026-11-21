@@ -65,8 +65,9 @@ const (
 	// vectors (about 100 NICs per vCPU) and SeaBIOS out of PCI I/O space (8 bridges).
 	maxDataNICIndex = 63
 	// arm64's virt machine gets no PCI bridges: its single bus holds the disk, the
-	// management NIC and at most 29 data NICs before QEMU runs out of slots.
-	maxDataNICIndexARM64 = 29
+	// management NIC and 29 data NICs before QEMU runs out of slots, but RouterOS (7.25.1)
+	// brings up only the first 22 data NICs there (ether2-ether23); ether24 never appears.
+	maxDataNICIndexARM64 = 22
 
 	// the launcher's CHR_INTF_WAIT and CHR_BOOT_WAIT defaults, and the time its config
 	// fetch and gateway check add, in seconds.

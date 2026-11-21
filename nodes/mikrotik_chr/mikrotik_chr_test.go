@@ -189,14 +189,14 @@ func TestInterfaceParsing(t *testing.T) {
 		"duplicate": {ifaces: []string{"eth1", "eth1"}, wantErr: true},
 		"arm64-limit": {
 			goarch: "arm64",
-			ifaces: []string{"ether2", "ether30"},
-			want:   []string{"eth1", "eth29"},
+			ifaces: []string{"ether2", "ether23"},
+			want:   []string{"eth1", "eth22"},
 		},
 		"arm64-overflow": {
 			goarch:  "arm64",
-			ifaces:  []string{"ether31"},
+			ifaces:  []string{"ether24"},
 			wantErr: true,
-			errText: `interface "ether31" (eth30) exceeds the maximum data NIC index 29 on arm64 (eth29 / ether30)`,
+			errText: `interface "ether24" (eth23) exceeds the maximum data NIC index 22 on arm64 (eth22 / ether23)`,
 		},
 	}
 
