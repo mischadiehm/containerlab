@@ -211,6 +211,9 @@ check_nic_index() { # check_nic_index <max-index>: reject indices beyond the NIC
 data_nic_device() { # data_nic_device <index> <mac>: the NIC's -device value (also used to re-plug it)
     # Every data NIC reports a full-duplex 10G link: without it virtio-net reports no
     # duplex, RouterOS sees half duplex and its 802.3ad bonding sends no LACPDUs.
+    # ctrl_rx=off keeps the NIC promiscuous. RouterOS does not add VRRP MACs to the
+    # virtio receive filter on routed (non-bridge) ports, and QEMU then drops every frame
+    # sent to the virtual router MAC.
     case "$PCI_BRIDGES" in
         1)
             # The default PC has only 29 free PCI slots, including management.
@@ -220,11 +223,11 @@ data_nic_device() { # data_nic_device <index> <mac>: the NIC's -device value (al
             # Keep MSI-X, but share one vector between RX/TX queues (plus one
             # for config) to reduce IRQ pressure.
             # Disabling MSI-X entirely can leave NICs missing in RouterOS.
-            printf '%s' "virtio-net,id=nic$1,netdev=d$1,mac=$2,bus=chrpci$(( ($1 - 1) / 25 + 1 )),addr=$(printf '0x%x' $(( ($1 - 1) % 25 + 1 ))),romfile=,vectors=2,speed=10000,duplex=full"
+            printf '%s' "virtio-net,id=nic$1,netdev=d$1,mac=$2,bus=chrpci$(( ($1 - 1) / 25 + 1 )),addr=$(printf '0x%x' $(( ($1 - 1) % 25 + 1 ))),romfile=,vectors=2,speed=10000,duplex=full,ctrl_rx=off"
             ;;
         *)
             # ARM64 uses the virt machine and keeps its existing NIC layout.
-            printf '%s' "virtio-net,id=nic$1,netdev=d$1,mac=$2,speed=10000,duplex=full"
+            printf '%s' "virtio-net,id=nic$1,netdev=d$1,mac=$2,speed=10000,duplex=full,ctrl_rx=off"
             ;;
     esac
 }
