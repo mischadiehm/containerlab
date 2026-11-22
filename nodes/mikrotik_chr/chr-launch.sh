@@ -93,6 +93,7 @@ DISK="${DISK:-128M}"
 INTF_WAIT="${CHR_INTF_WAIT:-60}"
 BOOT_WAIT="${CHR_BOOT_WAIT:-300}"
 INTFS="${CLAB_INTFS:-0}"
+IPV4_RESTART="${CHR_IPV4_RESTART:-0}"
 STARTUP_CFG=/ftpboot/config.auto.rsc
 # Per-container state in the rw layer: survives every restart, gone with the
 # container (destroy, redeploy --cleanup).
@@ -259,6 +260,10 @@ elif [ -f "$MGMT_FILE" ]; then
     . "$MGMT_FILE"
 fi
 log "management: ${M4:-no IPv4}${M6:+, $M6} via ${G4:-no gateway}${G6:+, $G6}"
+# A managed IPv4-only guest retains the same Docker IPv4 address on its disk.
+# Fresh guests still use isolated IPv6 link-local for their initial setup.
+[ -n "$M4" ] && [ -z "$M6" ] || IPV4_RESTART=0
+persisted_ipv4() { [ "$IPV4_RESTART" = 1 ] && [ -f "$DONE_MARKER" ]; }
 
 tunctl -t tap0 >/dev/null 2>&1 || ip tuntap add dev tap0 mode tap
 if [ ! -e "$SYSNET/$MGMT_BR" ]; then
@@ -452,30 +457,32 @@ rest_raw() { # rest_raw <user:pass> <path> <json> <timeout-s>  -> "<status> <bod
 is_err() { case "$1" in *'"error"'*) return 0 ;; *) return 1 ;; esac; }
 
 # ---- wait for RouterOS ----------------------------------------------------
-waited=0
 AUTH=""
-# A fresh official CHR disk has ONLY the factory `admin` account (blank
-# password): the first boot authenticates as that account whatever --username
-# asks for, and the requested user is created below. On a restart the pair that
-# answers is the requested user.
-while [ -z "$AUTH" ]; do
-    for _cred in "admin:" "admin:$PASSWORD" "$USERNAME:$PASSWORD"; do
-        rest "$_cred" system/resource >/dev/null 2>&1 && { AUTH="$_cred"; break; }
+if ! persisted_ipv4; then
+    waited=0
+    # A fresh official CHR disk has ONLY the factory `admin` account (blank
+    # password): the first boot authenticates as that account whatever --username
+    # asks for, and the requested user is created below. On a restart the pair that
+    # answers is the requested user.
+    while [ -z "$AUTH" ]; do
+        for _cred in "admin:" "admin:$PASSWORD" "$USERNAME:$PASSWORD"; do
+            rest "$_cred" system/resource >/dev/null 2>&1 && { AUTH="$_cred"; break; }
+        done
+        [ -n "$AUTH" ] && break
+        if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            log "qemu exited during boot"
+            exit 1
+        fi
+        sleep 2
+        waited=$((waited + 2))
+        if [ "$waited" -ge "$BOOT_WAIT" ]; then
+            log "RouterOS did not answer within ${BOOT_WAIT}s: leaving qemu running"
+            wait "$QEMU_PID"
+            exit 1
+        fi
     done
-    [ -n "$AUTH" ] && break
-    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
-        log "qemu exited during boot"
-        exit 1
-    fi
-    sleep 2
-    waited=$((waited + 2))
-    if [ "$waited" -ge "$BOOT_WAIT" ]; then
-        log "RouterOS did not answer within ${BOOT_WAIT}s: leaving qemu running"
-        wait "$QEMU_PID"
-        exit 1
-    fi
-done
-log "RouterOS answered after ${waited}s"
+    log "RouterOS answered after ${waited}s"
+fi
 
 # ---- data NICs: every one must be a RouterOS interface ----------------------
 # RouterOS's kernel can veto a virtio NIC that registers while RouterOS itself
@@ -549,7 +556,7 @@ check_data_nics() { # re-plug the data NICs RouterOS lacks; fails with $miss sti
     [ "$_round" -gt 1 ] && log "all $max data NICs are RouterOS interfaces after re-plugging"
     return 0
 }
-if ! check_data_nics; then
+if ! persisted_ipv4 && ! check_data_nics; then
     # shellcheck disable=SC2086  # a list of indices
     log "data NIC check FAILED: RouterOS has no interface for $(ether_names $miss)(of $max data NICs)"
     wait "$QEMU_PID"
@@ -740,9 +747,14 @@ discovery_setup() {
 # management address: proves the return path both ways, and the ARP/ND request
 # refreshes the gateway's neighbor entry when the IP was used by another MAC
 # before (a redeployed lab hands out the same addresses).
-mgmt_attach() {
-    [ -e "$SYSNET/$MGMT_BR/brif/eth0" ] || brctl addif "$MGMT_BR" eth0
+mgmt_link() {
+    if [ ! -e "$SYSNET/$MGMT_BR/brif/eth0" ]; then
+        brctl addif "$MGMT_BR" eth0 || return 1
+    fi
     ip link set eth0 up
+}
+mgmt_attach() {
+    mgmt_link || mgmt_fail "could not attach management link"
     for _pair in "$G4 ${M4%/*}" "$G6 ${M6%/*}"; do
         # shellcheck disable=SC2086  # split "gateway source"; an empty half skips the pair
         set -- $_pair
@@ -772,7 +784,28 @@ qmp_events() { # print QEMU's QMP events, one per line, while qemu runs
         while kill -0 "$QEMU_PID" 2>/dev/null; do sleep 5; done
     } | nc 127.0.0.1 "$QMP_EVENT_PORT" 2>/dev/null
 }
+ready_ipv4() {
+    # An ARP probe can confirm the guest's expected MAC without assigning a
+    # second address to its bridge. The lab runner checks HTTPS and NICs next.
+    local deadline=$(( $(date +%s) + BOOT_WAIT ))
+    rm -f "$READY_FILE"
+    while kill -0 "$QEMU_PID" 2>/dev/null && [ "$(date +%s)" -lt "$deadline" ]; do
+        if arping -D -I "$MGMT_BR" -w 2 -c 1 "${M4%/*}" 2>/dev/null \
+            | grep -Fiq "52:54:00:$node_id:00"; then
+            touch "$READY_FILE"
+            log "RouterOS management link ready over IPv4"
+            return 0
+        fi
+        sleep 2
+    done
+    log "RouterOS did not answer on its saved IPv4 address within ${BOOT_WAIT}s"
+    return 1
+}
 after_reboot() { # wait for RouterOS to answer, then check the data NICs again
+    if persisted_ipv4; then
+        ready_ipv4
+        return
+    fi
     log "RouterOS rebooted: checking the data NICs again"
     sleep 5
     _t0=$(date +%s)
@@ -816,9 +849,13 @@ watch_reboots() { # in the background: check the data NICs after every reboot
 # and the config are both gone and the bootstrap runs.
 if [ -f "$DONE_MARKER" ]; then
     log "already bootstrapped (restart): skipping config"
-    mgmt_setup
-    mgmt_attach
-    ready
+    if persisted_ipv4; then
+        mgmt_link && ready_ipv4
+    else
+        mgmt_setup
+        mgmt_attach
+        ready
+    fi
     watch_reboots
     wait "$QEMU_PID"
     exit 0

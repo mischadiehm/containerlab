@@ -202,7 +202,11 @@ As with RouterOS's normal discovery rules, including a bridge or bonding master 
 
 ## Restarts
 
+Containerlab reapplies the CHR link redirects after restoring parked links. The redirects carry control frames such as LACP and spanning tree to the new QEMU TAP interfaces.
+
 [`containerlab restart`](../../cmd/restart.md) and a `/system reboot` inside RouterOS keep the interface names, MAC addresses, configuration and links: the launcher persists the NIC identity in the container on first boot and does not re-run the bootstrap. A plain `docker restart` keeps the router and its management, but Docker deletes the node's veth links, which stay down until the node is restarted with containerlab or the lab is redeployed.
+
+For a node that disables IPv6 or HTTP after bootstrap, set `CHR_IPV4_RESTART: "1"` in the node environment and keep its assigned IPv4 management address on the RouterOS management interface. The launcher discovers the persisted guest by its MAC address over IPv4 ARP on containerlab restarts and RouterOS reboots. After a restart, verify the RouterOS management service and expected data ports through the configured IPv4 management channel. Initial provisioning still uses the standard bootstrap.
 
 ## File mounts
 

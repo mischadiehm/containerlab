@@ -237,6 +237,22 @@ func (n *mikrotikCHR) PreDeploy(ctx context.Context, params *clabnodes.PreDeploy
 // toward RouterOS would fail. tc ingress runs before the bridge: the bridge stays as the
 // launcher built it and no longer sees data frames.
 func (n *mikrotikCHR) PostDeploy(ctx context.Context, _ *clabnodes.PostDeployParams) error {
+	return n.redirectDataLinks(ctx, true)
+}
+
+// Start restores the data redirects after DefaultNode.Start unparks the links.
+// The old TAP interfaces, and the redirects to them, disappear when QEMU exits.
+func (n *mikrotikCHR) Start(ctx context.Context) error {
+	if err := n.DefaultNode.Start(ctx); err != nil {
+		return err
+	}
+	if n.ShouldSkipLifecycle() {
+		return nil
+	}
+	return n.redirectDataLinks(ctx, false)
+}
+
+func (n *mikrotikCHR) redirectDataLinks(ctx context.Context, requireAll bool) error {
 	wait := time.Duration(envSeconds(n.Cfg.Env, "CHR_INTF_WAIT", defaultIntfWait)+startPeriodSlack) * time.Second
 	deadline := time.Now().Add(wait)
 
@@ -245,13 +261,18 @@ func (n *mikrotikCHR) PostDeploy(ctx context.Context, _ *clabnodes.PostDeployPar
 			eth := ep.GetIfaceName()
 			tap := "tap" + strings.TrimPrefix(eth, "eth")
 
+			ethLink, err := netlink.LinkByName(eth)
+			if err != nil {
+				var notFound netlink.LinkNotFoundError
+				if !requireAll && errors.As(err, &notFound) {
+					// Node-filtered deployments can omit topology endpoints.
+					continue
+				}
+				return fmt.Errorf("node %q: interface %s: %w", n.Cfg.ShortName, eth, err)
+			}
 			tapLink, err := waitForLink(ctx, tap, deadline)
 			if err != nil {
 				return fmt.Errorf("node %q: %w", n.Cfg.ShortName, err)
-			}
-			ethLink, err := netlink.LinkByName(eth)
-			if err != nil {
-				return fmt.Errorf("node %q: interface %s: %w", n.Cfg.ShortName, eth, err)
 			}
 			if err := redirectIngress(ethLink, tapLink); err != nil {
 				return fmt.Errorf("node %q: redirect %s to %s: %w", n.Cfg.ShortName, eth, tap, err)
