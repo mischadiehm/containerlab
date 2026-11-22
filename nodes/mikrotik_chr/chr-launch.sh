@@ -46,7 +46,8 @@
 # Env (all optional, set under the node's `env:`); MEM, CPUS and DISK are the
 #   official image's own variables:
 #   MEM (qemu -m value, default 256 MiB + 8 MiB per data NIC and vCPU), CPUS (default 1),
-#   DISK (default 128M), CHR_INTF_WAIT (s, 60), CHR_BOOT_WAIT (s, 300)
+#   DISK (default 128M), CHR_INTF_WAIT (s, 60), CHR_BOOT_WAIT (s, 300),
+#   CHR_DATA_NICS (minimum number of data NICs, default 0: as many as linked)
 # Serial console: port 5000 inside the container
 #   (docker exec -it <node> nc 127.0.0.1 5000); the container itself has no
 #   address on the management network.
@@ -320,6 +321,11 @@ case "$prev" in *[!0-9]*|"") prev=0 ;; esac
 # the watcher bridges the late veths.
 case "$INTFS" in *[!0-9]*|"") INTFS=0 ;; esac
 [ "$INTFS" -gt "$max" ] && max="$INTFS"
+# CHR_DATA_NICS: create at least this many data NICs, whatever is linked, so a node keeps the
+# full port set of the hardware it stands in for (unlinked NICs have no carrier).
+CHR_DATA_NICS="${CHR_DATA_NICS:-0}"
+case "$CHR_DATA_NICS" in *[!0-9]*) CHR_DATA_NICS=0 ;; esac
+[ "$CHR_DATA_NICS" -gt "$max" ] && max="$CHR_DATA_NICS"
 check_nic_index "$max" || exit 1
 [ "$max" -gt "$prev" ] && { printf '%s\n' "$max" > "$NICS_FILE" 2>/dev/null || true; }
 
