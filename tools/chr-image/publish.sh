@@ -25,8 +25,9 @@ docker run --rm -i --mount "type=bind,src=$archive,dst=/chr-image.tar,readonly" 
         destination=docker://$1
         skopeo login --authfile "$authfile" --username "$2" --password-stdin ghcr.io
         skopeo inspect --raw "$source" > "$auth_dir/source.json"
+        source_digest=$(sha256sum < "$auth_dir/source.json")
         if skopeo inspect --authfile "$authfile" --raw "$destination" > "$auth_dir/remote.json" 2> "$auth_dir/error"; then
-            if ! cmp -s "$auth_dir/source.json" "$auth_dir/remote.json"; then
+            if [ "$source_digest" != "$(sha256sum < "$auth_dir/remote.json")" ]; then
                 echo "The published tag already points to a different image." >&2
                 exit 1
             fi
@@ -38,7 +39,9 @@ docker run --rm -i --mount "type=bind,src=$archive,dst=/chr-image.tar,readonly" 
             skopeo copy --authfile "$authfile" --all --preserve-digests "$source" "$destination"
         fi
         skopeo inspect --authfile "$authfile" --raw "$destination" > "$auth_dir/remote.json"
-        cmp "$auth_dir/source.json" "$auth_dir/remote.json"
-        digest=$(sha256sum "$auth_dir/remote.json")
-        printf "Published %s@sha256:%s\n" "${1%:*}" "${digest%% *}"
+        if [ "$source_digest" != "$(sha256sum < "$auth_dir/remote.json")" ]; then
+            echo "The registry index digest differs from the build archive." >&2
+            exit 1
+        fi
+        printf "Published %s@sha256:%s\n" "${1%:*}" "${source_digest%% *}"
     ' publish "$destination" "$3"
