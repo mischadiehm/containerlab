@@ -1,9 +1,31 @@
 --- start.sh.orig
 +++ start.sh
-@@ -108,6 +108,13 @@
-     exit 1
- fi
- 
+@@ -25,6 +25,35 @@
+     echo "$mac_hex" | sed 's/.\{2\}/&:/g;s/:$//'
+ }
+
++# --net=host would have us bridge away the interfaces of the machine we run on
++in_host_netns() {
++    for netdir in /sys/class/net/*; do
++        if [ -e "$netdir/device" ]; then
++            echo "host interface: ${netdir##*/}"
++            return 0
++        fi
++    done
++    return 1
++}
++
++if [ ! -d /sys/class/net ]; then
++    echo "no /sys/class/net, cannot look up interfaces" >&2
++    exit 1
++fi
++
++if in_host_netns; then
++    echo "refusing to reconfigure the network of the host," \
++	 "run the container in its own network namespace" >&2
++    exit 1
++fi
++
 +# Optional startup hooks; an empty directory preserves the default startup.
 +for startup_script in /etc/chr/start.d/*.sh; do
 +    [ -f "$startup_script" ] || continue
@@ -12,5 +34,5 @@
 +done
 +
  echo "" > /etc/qemu/bridge.conf
- 
+
  qemu="qemu-system-x86_64"
