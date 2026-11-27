@@ -1,1 +1,1 @@
-docker.io/mikrotik/chr:7.26beta7@sha256:b68f34a50544f6464d592cdd07ecc1d08017d6ec6837ac42b7dbe701d3c1ca6a
+docker.io/mikrotik/chr:7.25.2@sha256:bff78e076a6ce94134c65f6d8cbcf714a066862ee4e240ea6c9bcbe812ab92f3
