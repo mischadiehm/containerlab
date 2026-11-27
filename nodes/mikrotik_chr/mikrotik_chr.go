@@ -4,10 +4,9 @@
 
 // Package mikrotik_chr runs MikroTik RouterOS CHR from the official mikrotik/chr image.
 //
-// The image is MikroTik's own distribution (Alpine + qemu + the CHR disk) and is used
-// unmodified: the kind writes chr-launch.sh into the node's lab directory, bind-mounts it
-// read-only and sets it as the entrypoint in place of the image's /start.sh, which is not
-// orchestration-ready (containerlab#3116, #3464).
+// The kind bind-mounts its launcher and, for the default entrypoint, a startup
+// hook. The image must provide tc and /start.sh startup hooks, which invoke
+// the launcher. Unsupported images fail before network or guest setup.
 package mikrotik_chr
 
 import (
@@ -41,6 +40,9 @@ var (
 
 	//go:embed chr-launch.sh
 	launcherScript []byte
+
+	//go:embed 50-containerlab.sh
+	startupHookScript []byte
 )
 
 const (
@@ -49,6 +51,9 @@ const (
 
 	launcherFName = "chr-launch.sh"
 	launcherPath  = "/chr-launch.sh"
+
+	startupHookFName = "50-containerlab.sh"
+	startupHookPath  = "/etc/chr/start.d/" + startupHookFName
 
 	// readyFile is written by the launcher once RouterOS accepted the credentials and the
 	// startup config, and removed at every container start.
@@ -94,6 +99,8 @@ type mikrotikCHR struct {
 	// goarch selects the NIC layout the interface limit is checked against. The
 	// containerlab binary's architecture matches the image's outside emulated setups.
 	goarch string
+
+	defaultEntrypoint bool
 }
 
 func (n *mikrotikCHR) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) error {
@@ -128,8 +135,12 @@ func (n *mikrotikCHR) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOpti
 		fmt.Sprint(path.Join(n.Cfg.LabDir, launcherFName), ":", launcherPath, ":ro"),
 	)
 
-	if n.Cfg.Entrypoint == "" {
+	n.defaultEntrypoint = n.Cfg.Entrypoint == ""
+	if n.defaultEntrypoint {
 		n.Cfg.Entrypoint = "/bin/sh " + launcherPath
+		n.Cfg.Binds = append(n.Cfg.Binds,
+			path.Join(n.Cfg.LabDir, startupHookFName)+":"+startupHookPath+":ro",
+		)
 	}
 	n.Cfg.Cmd = fmt.Sprintf("--hostname %s", n.Cfg.ShortName)
 
@@ -240,6 +251,13 @@ func (n *mikrotikCHR) PreDeploy(ctx context.Context, params *clabnodes.PreDeploy
 	dst := filepath.Join(n.Cfg.LabDir, launcherFName)
 	if err := os.WriteFile(dst, launcherScript, clabconstants.PermissionsFileDefault); err != nil {
 		return fmt.Errorf("node %q: failed to write %s: %w", n.Cfg.ShortName, dst, err)
+	}
+
+	if n.defaultEntrypoint {
+		dst = filepath.Join(n.Cfg.LabDir, startupHookFName)
+		if err := os.WriteFile(dst, startupHookScript, clabconstants.PermissionsFileDefault); err != nil {
+			return fmt.Errorf("node %q: failed to write %s: %w", n.Cfg.ShortName, dst, err)
+		}
 	}
 
 	return nil

@@ -4,23 +4,18 @@
 #
 # The image is MikroTik's own Docker Hub distribution (Alpine + qemu +
 # /diskimage/chr-<ver>.img + /start.sh). This script is bind-mounted into the
-# node and set as its entrypoint by the containerlab `mikrotik_chr` kind. It replaces
-# the image's /start.sh, which is not orchestration-ready (containerlab#3116):
-# it scans interfaces once before containerlab attaches the links, bridges the
-# management NIC so the container IP never reaches the router, and imports no
-# startup config.
+# node by the containerlab `mikrotik_chr` kind. The image must provide tc and
+# startup hooks: it hands off to /start.sh and resumes via 50-containerlab.sh.
 #
 # What it does (vrnetlab's mikrotik/routeros launch.py is the model, re-done
-# with the image's own busybox + qemu: no python, no ftp client, no tc):
+# with the image's own busybox and qemu):
 #   1. waits for the CLAB_INTFS data interfaces containerlab attaches (eth1..N)
 #   2. management, transparent: the container's eth0 is bridged with the VM's
 #      ether1 tap, and eth0's addresses and default gateways move into RouterOS
 #      ether1. The router IS the node's management address: management services
-#      reach it directly, nothing is port-forwarded. The image ships only
-#      busybox (no tc), so this uses a bridge where vrnetlab uses tc-mirred
-#   3. data: one tap per container interface, bridged pairwise (ethN <-> tapN,
-#      forwarded like a cable: LLDP, LACP and 802.1X pass, no MAC learning,
-#      no multicast snooping, no netfilter, no IPv6 of its own). NIC order
+#      reach it directly through the management bridge
+#   3. data: one tap per container interface, wired pairwise (ethN <-> tapN)
+#      with reciprocal tc redirects via the startup hook. NIC order
 #      in the VM follows the eth index, so container ethN is always RouterOS
 #      ether(N+1), even with gaps
 #   4. after boot, over IPv6 link-local on the management bridge (no address is
@@ -72,6 +67,26 @@
 
 set -u
 
+READY_FILE=/.chr-launch-ready
+rm -f "$READY_FILE"
+
+if ! command -v tc >/dev/null 2>&1; then
+    echo "chr-launch: image requires iproute2-tc and /start.sh startup hooks" >&2
+    exit 1
+fi
+if [ "${1:-}" = --chr-startup-hook ]; then
+    shift
+else
+    # The hook mount creates its directory even on an unsupported image.
+    # Require the proposed hook loop before invoking the image's startup.
+    if [ ! -f /etc/chr/start.d/50-containerlab.sh ] ||
+        ! grep -q '^[[:space:]]*for .* in /etc/chr/start\.d/\*\.sh;' /start.sh 2>/dev/null; then
+        echo "chr-launch: image requires /start.sh hooks in /etc/chr/start.d" >&2
+        exit 1
+    fi
+    exec /bin/sh /start.sh "$@"
+fi
+
 # Credentials come from the USERNAME/PASSWORD env the kind sets (no quoting
 # limits on the password); --username/--password still override them.
 USERNAME="${USERNAME:-admin}"
@@ -98,7 +113,6 @@ STARTUP_CFG=/ftpboot/config.auto.rsc
 # Per-container state in the rw layer: survives every restart, gone with the
 # container (destroy, redeploy --cleanup).
 DONE_MARKER=/.chr-launch-bootstrapped
-READY_FILE=/.chr-launch-ready
 ID_FILE=/.chr-launch-node-id
 NICS_FILE=/.chr-launch-nics
 MGMT_TABLE=mgmt
@@ -126,8 +140,6 @@ for d in "$SYSNET"/eth[1-9]*; do
     sysctl -qw "net.ipv6.conf.eth$n.disable_ipv6=1" ||
         log "could not disable IPv6 on eth$n before setup"
 done
-
-rm -f "$READY_FILE"
 
 FETCH_PORT=8080
 # QEMU's QMP monitors, inside the container only: one re-plugs NICs RouterOS
@@ -290,10 +302,8 @@ if [ ! -e "$SYSNET/$MGMT_BR" ]; then
     ip addr flush dev eth0
     # The launcher's side of the bootstrap channel: IPv6 link-local on the
     # bridge only. eth0 and tap0 are plain bridge ports.
-    sysctl -qw net.ipv6.conf.default.accept_ra=0 2>/dev/null
     brctl addbr "$MGMT_BR"
     brctl setfd "$MGMT_BR" 0 2>/dev/null
-    echo 16384 > "$SYSNET/$MGMT_BR/bridge/group_fwd_mask" 2>/dev/null
     ip link set "$MGMT_BR" address "52:54:01:$node_id:00"
     ip link set tap0 mtu "$_mtu"
     ip link set "$MGMT_BR" mtu "$_mtu"
@@ -327,7 +337,7 @@ bridge_ll() {
 
 # NIC order = PCI order = the order of the -device args below. Walk
 # eth1..ethMAX so a gap (links on ether2 and ether5 only) keeps RouterOS
-# numbering aligned: a missing ethN still gets a tap, just no bridge. The count
+# numbering aligned: a missing ethN still gets a tap with guest carrier down. The count
 # never shrinks across restarts: a `docker restart` recreates the netns and
 # every lab veth of the node is gone, and a NIC absent for one boot loses the
 # config bound to it. The tap keeps ether(N+1) a real interface, its link comes
@@ -343,7 +353,7 @@ case "$prev" in *[!0-9]*|"") prev=0 ;; esac
 [ "$prev" -gt "$max" ] && max="$prev"
 # The wait above can end short of CLAB_INTFS on a large lab (links attach after
 # every container started): the NIC set still spans the expected count, and
-# the watcher bridges the late veths.
+# the watcher attaches the late veths.
 case "$INTFS" in *[!0-9]*|"") INTFS=0 ;; esac
 [ "$INTFS" -gt "$max" ] && max="$INTFS"
 check_nic_index "$max" || exit 1
@@ -356,82 +366,65 @@ if [ -z "${MEM:-}" ]; then
     MEM=$((256 + 8 * CPUS * max))
 fi
 
-bridge_eth() { # bridge_eth <i>: container ethI joins brI beside tapI (brI made once)
-    _mtu="$(cat "$SYSNET/eth$1/mtu" 2>/dev/null || echo 1500)"
-    if [ ! -e "$SYSNET/br$1" ]; then
-        brctl addbr "br$1"
-        ip link set "br$1" mtu "$_mtu"
-        ip link set "tap$1" mtu "$_mtu"
-        # Forward the reserved 01:80:c2:00:00:0X groups, as tc mirred does:
-        # 802.1X (bit 3), LLDP (bit 14) and every other bit the bridge
-        # accepts (65528, the value netlab sets). STP BPDUs pass because STP
-        # is off. The bridge refuses LACP (bit 2), so each port forwards it
-        # (below); pause frames (bit 1) never cross a bridge.
-        echo 65528 > "$SYSNET/br$1/bridge/group_fwd_mask" ||
-            log "could not enable link-local forwarding on bridge br$1"
-        # A cable does not filter multicast: without snooping the bridge
-        # floods every group, also once a lab runs an IGMP or MLD querier.
-        echo 0 > "$SYSNET/br$1/bridge/multicast_snooping" ||
-            log "could not turn multicast snooping off on bridge br$1"
-        brctl addif "br$1" "tap$1"
-        echo 4 > "$SYSNET/tap$1/brport/group_fwd_mask" ||
-            log "could not enable LACP forwarding on tap$1 (bridge br$1)"
-        # The bridge stands in for a cable, so neither port learns MACs. A
-        # learning bridge drops a frame whose destination it learned on the
-        # port the frame came in on: after a MAC moves between the two sides
-        # (an MLAG peer link, a bond failover), frames to it from that side
-        # are dropped until the MAC is seen on the other port or ages out
-        # (300 s). busybox brctl has no learning option.
-        echo 0 > "$SYSNET/tap$1/brport/learning" ||
-            log "could not turn MAC learning off on tap$1 (bridge br$1)"
-        # A cable sends nothing of its own: no IPv6 on the bridge or its
-        # ports, so they send no router solicitations, MLD reports or DAD
-        # probes to RouterOS or the peer (vrnetlab flushes IPv6 on its taps).
-        sysctl -qw "net.ipv6.conf.br$1.disable_ipv6=1" ||
-            log "could not disable IPv6 on bridge br$1"
-        sysctl -qw "net.ipv6.conf.tap$1.disable_ipv6=1" ||
-            log "could not disable IPv6 on tap$1 (bridge br$1)"
-    fi
-    sysctl -qw "net.ipv6.conf.eth$1.disable_ipv6=1" ||
-        log "could not disable IPv6 on eth$1 (bridge br$1)"
-    # Bridged frames skip netfilter, as with vrnetlab's tc mirred: Docker's
-    # DNS NAT rules in this namespace would otherwise track and defragment
-    # them. Per network namespace (Linux 5.3 and later), present only while
-    # br_netfilter is loaded (it can load later, so set on every join); the
-    # per-bridge nf_call_* cannot turn it off.
-    if [ -d /proc/sys/net/bridge ]; then
-        sysctl -qw net.bridge.bridge-nf-call-iptables=0 \
-            net.bridge.bridge-nf-call-ip6tables=0 \
-            net.bridge.bridge-nf-call-arptables=0 ||
-            log "could not keep bridged frames out of netfilter (bridge br$1)"
-    fi
-    brctl addif "br$1" "eth$1"
-    echo 4 > "$SYSNET/eth$1/brport/group_fwd_mask" ||
-        log "could not enable LACP forwarding on eth$1 (bridge br$1)"
-    # A veth that rejoins a bridge already up forwards before learning is off:
-    # drop what it learned in between.
-    echo 0 > "$SYSNET/eth$1/brport/learning" ||
-        log "could not turn MAC learning off on eth$1 (bridge br$1)"
-    echo 1 > "$SYSNET/eth$1/brport/flush" 2>/dev/null
-    ip link set "eth$1" up
-    ip link set "br$1" up
+qmp() { # qmp <command>...: run QMP commands (one JSON object each), print the replies
+    { printf '%s\n' '{"execute":"qmp_capabilities"}' "$@"; sleep 1; } \
+        | timeout 5 nc 127.0.0.1 "$QMP_PORT" 2>/dev/null
 }
-# A veth that lands or returns while qemu runs (containerlab restores a link
-# right after a restart --node, a large lab attaches late, a peer node's
-# redeploy recreates the pair) joins its bridge as it appears, so the RouterOS
-# interface behind tapN gets its link back without a restart here.
-# Only an up veth is bridged: one that containerlab parks for a restart, or
-# that leaves with a deleted pair, is set down before the kernel takes it out
-# of its bridge, and bridging it then would only fail.
+set_link_command() { # set_link_command <index> <true|false>
+    printf '{"execute":"set_link","arguments":{"name":"d%s","up":%s}}' "$1" "$2"
+}
+set_data_link() {
+    _link_reply="$(qmp "$(set_link_command "$1" "$2")")"
+    printf '%s' "$_link_reply" | grep -q '"error"' && return 1
+    [ "$(printf '%s' "$_link_reply" | grep -c '"return":')" -eq 2 ]
+}
+
+data_veth_up() {
+    [ -e "$SYSNET/eth$1" ] &&
+        [ $(( $(cat "$SYSNET/eth$1/flags" 2>/dev/null || echo 0) & 1 )) -eq 1 ]
+}
+redirect_eth() { # redirect_eth <index>: connect both ingress paths, preserving the veth MTU
+    _ifindex="$(cat "$SYSNET/eth$1/ifindex")" || return 1
+    _mtu="$(cat "$SYSNET/eth$1/mtu")" || return 1
+    sysctl -qw "net.ipv6.conf.eth$1.disable_ipv6=1" \
+        "net.ipv6.conf.tap$1.disable_ipv6=1" || return 1
+    ip link set "tap$1" mtu "$_mtu" up || return 1
+    tc qdisc replace dev "eth$1" clsact || return 1
+    tc qdisc replace dev "tap$1" clsact || return 1
+    tc filter replace dev "eth$1" ingress protocol all pref 1 handle 1 flower \
+        action mirred egress redirect dev "tap$1" || return 1
+    tc filter replace dev "tap$1" ingress protocol all pref 1 handle 1 flower \
+        action mirred egress redirect dev "eth$1" || return 1
+    [ "$(cat "$SYSNET/eth$1/ifindex" 2>/dev/null)" = "$_ifindex" ] || return 1
+    printf '%s\n' "$_ifindex" >"/tmp/chr-tc-$1.ifindex"
+}
+
+# Reinstall redirects when a veth is recreated or restored. Missing and down
+# veths lower guest carrier, including gaps in the data NIC numbering.
+watch_tc_link() {
+    _previous="$(cat "/tmp/chr-tc-$1.ifindex" 2>/dev/null || echo 0)"
+    if data_veth_up "$1"; then
+        _current="$(cat "$SYSNET/eth$1/ifindex" 2>/dev/null)" || return
+        [ "$_current" != "$_previous" ] || return
+        if redirect_eth "$1" && set_data_link "$1" true; then
+            log "link eth$1 attached: tc redirect to tap$1"
+        else
+            echo 0 >"/tmp/chr-tc-$1.ifindex"
+            log "could not attach eth$1 to tap$1"
+        fi
+    elif [ "$_previous" != 0 ] && set_data_link "$1" false; then
+        echo 0 >"/tmp/chr-tc-$1.ifindex"
+        log "link eth$1 absent: guest link down"
+    fi
+}
+
+# Attach veths as they arrive after startup, a restart or a peer's redeploy.
 watch_links() {
     _warned=""
     while kill -0 "$QEMU_PID" 2>/dev/null; do
         i=1
         while [ "$i" -le "$max" ]; do
-            if [ -e "$SYSNET/eth$i" ] && [ ! -e "$SYSNET/br$i/brif/eth$i" ] &&
-                [ $(( $(cat "$SYSNET/eth$i/flags" 2>/dev/null || echo 0) & 1 )) -eq 1 ]; then
-                bridge_eth "$i" && log "link eth$i attached: bridged to tap$i"
-            fi
+            watch_tc_link "$i"
             i=$((i + 1))
         done
         for d in "$SYSNET"/eth[1-9]*; do
@@ -446,12 +439,43 @@ watch_links() {
     done
 }
 
+# Set initial guest carrier before running the CPUs so disconnected slots
+# reach RouterOS with no link from the first moment.
+initialize_tc_links() {
+    _qmp_wait=0
+    until qmp '{"execute":"query-status"}' | grep -q '"return":'; do
+        if ! kill -0 "$QEMU_PID" 2>/dev/null || [ "$_qmp_wait" -ge 10 ]; then
+            log "QMP did not become ready"
+            return 1
+        fi
+        sleep 1
+        _qmp_wait=$((_qmp_wait + 1))
+    done
+    _index=1
+    while [ "$_index" -le "$max" ]; do
+        _up=false
+        [ "$(cat "/tmp/chr-tc-$_index.ifindex")" = 0 ] || _up=true
+        set -- "$@" "$(set_link_command "$_index" "$_up")"
+        _index=$((_index + 1))
+    done
+    _initial="$(qmp "$@" '{"execute":"cont"}')"
+    if printf '%s' "$_initial" | grep -q '"error"' ||
+        [ "$(printf '%s' "$_initial" | grep -c '"return":')" -ne "$((max + 2))" ]; then
+        log "could not initialize guest link states: $_initial"
+        return 1
+    fi
+}
+
 i=1
 speeds=""
 while [ "$i" -le "$max" ]; do
     tap="tap$i"
     tunctl -t "$tap" >/dev/null 2>&1 || ip tuntap add dev "$tap" mode tap
-    [ -e "$SYSNET/eth$i" ] && bridge_eth "$i"
+    echo 0 >"/tmp/chr-tc-$i.ifindex"
+    if data_veth_up "$i" && ! redirect_eth "$i"; then
+        log "tc setup failed on eth$i"
+        exit 1
+    fi
     ip link set "$tap" up
     NET="$NET $(qemu_data_nic "$i" "$(nic_mac "$i")")"
     speeds="$speeds ether$((i + 1))=$(data_nic_speed "$i")"
@@ -462,7 +486,7 @@ done
 [ "$max" -gt 0 ] && log "data NIC speeds (Mb/s):$speeds"
 
 # shellcheck disable=SC2086
-$QEMU $ACCEL -display none -monitor none \
+$QEMU $ACCEL -S -display none -monitor none \
     -qmp "tcp:127.0.0.1:$QMP_PORT,server,nowait" \
     -qmp "tcp:127.0.0.1:$QMP_EVENT_PORT,server,nowait" \
     -m "$MEM" -smp "cpus=$CPUS" \
@@ -472,6 +496,11 @@ $QEMU $ACCEL -display none -monitor none \
 QEMU_PID=$!
 trap 'kill "$QEMU_PID" 2>/dev/null; wait "$QEMU_PID" 2>/dev/null; exit 0' TERM INT
 log "qemu started (pid $QEMU_PID, mem ${MEM}M, cpus $CPUS, data nics $max)"
+if ! initialize_tc_links; then
+    kill "$QEMU_PID" 2>/dev/null
+    wait "$QEMU_PID" 2>/dev/null
+    exit 1
+fi
 watch_links &
 
 # ---- REST helpers ---------------------------------------------------------
@@ -575,10 +604,6 @@ missing_nics() { # indices of the data NICs RouterOS has no interface for
 ether_names() { # ether_names <index>...: the RouterOS names of data NICs
     for _i; do printf 'ether%s ' $((_i + 1)); done
 }
-qmp() { # qmp <command>...: run QMP commands (one JSON object each), print the replies
-    { printf '%s\n' '{"execute":"qmp_capabilities"}' "$@"; sleep 1; } \
-        | timeout 5 nc 127.0.0.1 "$QMP_PORT" 2>/dev/null
-}
 replug_nic() { # replug_nic <index>: unplug data NIC <index>, plug it back at the same address
     qmp "{\"execute\":\"device_del\",\"arguments\":{\"id\":\"nic$1\"}}" >/dev/null
     # The guest ejects the device over ACPI hotplug; its id is free once it is gone.
@@ -591,7 +616,10 @@ replug_nic() { # replug_nic <index>: unplug data NIC <index>, plug it back at th
     done
     # human-monitor-command answers "" on success, the error text otherwise
     qmp "{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"device_add $(data_nic_device "$1" "$(nic_mac "$1")")\"}}" \
-        | grep -q '"return": *""'
+        | grep -q '"return": *""' || return 1
+    if ! data_veth_up "$1"; then
+        set_data_link "$1" false
+    fi
 }
 check_data_nics() { # re-plug the data NICs RouterOS lacks; fails with $miss still missing
     _n=-1; _same=0; _t=0
