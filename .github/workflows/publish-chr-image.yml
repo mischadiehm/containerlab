@@ -21,6 +21,7 @@ jobs:
           platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build both architectures
+        id: build
         run: sh tools/chr-image/build.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/chr-image.tar"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -28,7 +29,20 @@ jobs:
           path: ${{ runner.temp }}/chr-image.tar
           compression-level: 0
           retention-days: 7
+      - name: Publish to registry.narrowin.com
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          CHR_REGISTRY_TOKEN: ${{ secrets.CHR_REGISTRY_TOKEN }}
+          CHR_REGISTRY_USERNAME: ${{ vars.CHR_REGISTRY_USERNAME }}
+        run: |
+          if [ -z "$CHR_REGISTRY_TOKEN" ] || [ -z "$CHR_REGISTRY_USERNAME" ]; then
+            echo "::error::Set CHR_REGISTRY_TOKEN and CHR_REGISTRY_USERNAME to publish to registry.narrowin.com/narrowin/chr."
+            exit 1
+          fi
+          printf '%s\n' "$CHR_REGISTRY_TOKEN" |
+            sh tools/chr-image/publish.sh "$RUNNER_TEMP/chr-image.tar" "$GITHUB_REF_NAME" "$CHR_REGISTRY_USERNAME" registry.narrowin.com
       - name: Publish to Narrowin GHCR
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           CHR_GHCR_TOKEN: ${{ secrets.CHR_GHCR_TOKEN }}
           CHR_GHCR_USERNAME: ${{ vars.CHR_GHCR_USERNAME }}
