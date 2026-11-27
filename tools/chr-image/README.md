@@ -1,0 +1,30 @@
+# Build the CHR image
+
+For a new RouterOS version, update `base-image.txt` with the version and the
+official multi-platform digest. Review that image's `/start.sh` on both
+architectures before updating `start.sh.sha256` or adapting the hook patch.
+The build checks the original script, applies the patch without fuzz, installs
+`tc`, and checks that the RouterOS disk bytes still match the base.
+
+Commit the inputs on `md/chr-startup-hooks`. Push a tag named
+`chr-image-<RouterOS-version>-r<revision>` on that commit. The tag triggers the
+**Build CHR image** workflow in the fork. The workflow builds AMD64 and ARM64 in
+one OCI archive and uploads it as an artifact. Each platform records the
+containerlab commit and official base image in its OCI labels.
+
+Set `CHR_GHCR_TOKEN` to a dedicated credential with write access to
+`ghcr.io/narrowin/vrnetlab_mikrotik_routeros` to publish automatically. Set the
+`CHR_GHCR_USERNAME` variable if the credential belongs to a different account
+from the fork owner. Without the secret, download the tag's `chr-image.tar`
+artifact and publish it from the checkout using an authorized GHCR login.
+
+```sh
+gh auth token | sh tools/chr-image/publish.sh chr-image.tar chr-image-7.26beta7-r1 "$(gh api user --jq .login)"
+```
+
+The publisher verifies the index digest and rejects changes to a tag that
+already points to a different image. Use a new revision for a new build.
+
+The [MLAG lab main branch](https://github.com/narrowin/mikrotik-mlag-testsuite/tree/main)
+pins the qualified GHCR digest. Publishing a tag leaves that pin in place.
+Update the topology pins and image inventory together after qualification.
