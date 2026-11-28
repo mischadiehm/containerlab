@@ -2,7 +2,7 @@ name: 16-02-chr-high-ports
 topology:
   kinds:
     mikrotik_chr:
-      image: mikrotik/chr:7.24.5
+      image: ghcr.io/narrowin/vrnetlab_mikrotik_routeros:chr-image-7.24.7-r1@sha256:12a4073b933788424cfcabb9594e910d9f196fb87cfaa7f6a60d97ddc698e705
   nodes:
     r1:
       kind: mikrotik_chr
