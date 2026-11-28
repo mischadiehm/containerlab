@@ -1,0 +1,55 @@
+name: Build CHR image
+
+on:
+  push:
+    tags: ['chr-image-*']
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    if: github.repository == 'mischadiehm/containerlab'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build both architectures
+        id: build
+        run: sh tools/chr-image/build.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/chr-image.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ github.ref_name }}
+          path: ${{ runner.temp }}/chr-image.tar
+          compression-level: 0
+          retention-days: 7
+      - name: Publish to registry.narrowin.com
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          CHR_REGISTRY_TOKEN: ${{ secrets.CHR_REGISTRY_TOKEN }}
+          CHR_REGISTRY_USERNAME: ${{ vars.CHR_REGISTRY_USERNAME }}
+        run: |
+          if [ -z "$CHR_REGISTRY_TOKEN" ] || [ -z "$CHR_REGISTRY_USERNAME" ]; then
+            echo "::error::Set CHR_REGISTRY_TOKEN and CHR_REGISTRY_USERNAME to publish to registry.narrowin.com/narrowin/chr."
+            exit 1
+          fi
+          printf '%s\n' "$CHR_REGISTRY_TOKEN" |
+            sh tools/chr-image/publish.sh "$RUNNER_TEMP/chr-image.tar" "$GITHUB_REF_NAME" "$CHR_REGISTRY_USERNAME" registry.narrowin.com
+      - name: Publish to Narrowin GHCR
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          CHR_GHCR_TOKEN: ${{ secrets.CHR_GHCR_TOKEN }}
+          CHR_GHCR_USERNAME: ${{ vars.CHR_GHCR_USERNAME }}
+        run: |
+          if [ -z "$CHR_GHCR_TOKEN" ]; then
+            echo 'Download the image artifact and publish it with tools/chr-image/publish.sh.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          printf '%s\n' "$CHR_GHCR_TOKEN" |
+            sh tools/chr-image/publish.sh "$RUNNER_TEMP/chr-image.tar" "$GITHUB_REF_NAME" "${CHR_GHCR_USERNAME:-$GITHUB_REPOSITORY_OWNER}"

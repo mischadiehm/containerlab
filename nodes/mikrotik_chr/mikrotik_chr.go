@@ -4,10 +4,9 @@
 
 // Package mikrotik_chr runs MikroTik RouterOS CHR from the official mikrotik/chr image.
 //
-// The image is MikroTik's own distribution (Alpine + qemu + the CHR disk) and is used
-// unmodified: the kind writes chr-launch.sh into the node's lab directory, bind-mounts it
-// read-only and sets it as the entrypoint in place of the image's /start.sh, which is not
-// orchestration-ready (containerlab#3116, #3464).
+// The kind bind-mounts its launcher and uses it directly as the default
+// entrypoint. The image must provide tc; its /start.sh is not used or modified.
+// Images without tc fail before network or guest setup.
 package mikrotik_chr
 
 import (

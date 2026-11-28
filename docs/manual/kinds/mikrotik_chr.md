@@ -6,9 +6,9 @@ kind_display_name: MikroTik RouterOS CHR
 ---
 # -{{ kind_display_name }}-
 
-[MikroTik RouterOS](https://mikrotik.com/software) Cloud Hosted Router (CHR) from the **official [`mikrotik/chr`](https://hub.docker.com/r/mikrotik/chr) image** is identified with the `-{{ kind_code_name }}-` kind in the [topology file](../topo-def-file.md). The image is published by MikroTik for `amd64` and `arm64` and is used as is: no [vrnetlab](../vrnetlab.md) build is needed.
+[MikroTik RouterOS](https://mikrotik.com/software) Cloud Hosted Router (CHR) from the **official [`mikrotik/chr`](https://hub.docker.com/r/mikrotik/chr) image** is identified with the `-{{ kind_code_name }}-` kind in the [topology file](../topo-def-file.md). The image is published by MikroTik for `amd64` and `arm64`. This kind requires `tc` from Alpine's `iproute2-tc` package; no [vrnetlab](../vrnetlab.md) build is needed.
 
-The image is a QEMU VM (Alpine, qemu and the CHR disk) in a container. Its own `/start.sh` is not made for orchestrated links ([#3116](https://github.com/srl-labs/containerlab/issues/3116)), so the kind writes a launcher script into the node's lab directory, mounts it read-only and runs it as the entrypoint instead. The launcher uses only the tools that ship in the image.
+The image is a QEMU VM (Alpine, qemu and the CHR disk) in a container. Its own `/start.sh` is not made for orchestrated links ([#3116](https://github.com/srl-labs/containerlab/issues/3116)), so the kind writes a launcher script into the node's lab directory, mounts it read-only and runs it directly as the entrypoint. No startup hook or change to `/start.sh` is required. The launcher retains management provisioning and startup-config import.
 
 /// note
 The [`mikrotik_ros`](vr-ros.md) kind runs CHR from an image you build with vrnetlab. Both kinds use the same interface naming and startup config format, so a lab moves from one to the other by changing `kind` and `image`.
@@ -17,10 +17,13 @@ The [`mikrotik_ros`](vr-ros.md) kind runs CHR from an image you build with vrnet
 ## Getting -{{ kind_display_name }}- image
 
 ```bash
-docker pull mikrotik/chr:7.24.5
+docker build -t chr-tc:local - <<'EOF'
+FROM mikrotik/chr:7.25.2
+RUN apk add --no-cache iproute2-tc
+EOF
 ```
 
-Tags follow RouterOS versions, plus `stable`, `long-term`, `testing` and `development`. This kind has been tested with 7.24.5 (stable), 7.23.8 (long-term) and 7.25rc2 (testing).
+Use `chr-tc:local` as the node image, or use a published image that already contains `tc`. Official tags follow RouterOS versions, plus `stable`, `long-term`, `testing` and `development`. Historical bridge-based checks used 7.24.5 (stable), 7.23.8 (long-term) and 7.25rc2 (testing). The tc integration was qualified separately on 7.26beta7; qualify other RouterOS versions for your lab before relying on them.
 
 ## Managing -{{ kind_display_name }}- nodes
 
@@ -67,11 +70,9 @@ You can use [interface names](../topo-def-file.md#interface-naming) in the topol
 Data ports start at `ether2`: `ether1` is the management interface. Using `ether1` in a topology results in an error.
 ///
 
-The container interface `ethN` is RouterOS `ether(N+1)`, also when links leave gaps: a link on `eth12` alone still lands on `ether13`, with `ether2` to `ether12` present and unlinked. Interface MTU follows the link MTU, and LLDP and LACP frames are forwarded, so `/ip neighbor` shows the peers and 802.3ad bonds can form. The bridge between a container interface and its RouterOS port forwards like a cable: it learns no MAC addresses (a MAC that moves between its two sides, as on an MLAG peer link, stays reachable), filters no multicast, passes STP, LACP, LLDP and 802.1X frames, disables bridge netfilter hooks during link setup and sends no IPv6 traffic of its own.
+The container interface `ethN` is RouterOS `ether(N+1)`, also when links leave gaps: a link on `eth12` alone still lands on `ether13`, with `ether2` to `ether12` present and unlinked. Interface MTU follows the link MTU. Reciprocal tc redirects connect each data veth to its QEMU TAP without a Linux data bridge, preserving Ethernet frames including STP, LACP, LLDP and 802.1X. The data connections have no bridge MAC learning, multicast snooping or bridge netfilter settings.
 
-The kind sets `net.ipv6.conf.default.disable_ipv6=1` through the container runtime before the launcher runs, so data interfaces start with IPv6 disabled even when they arrive before the launcher. The launcher also disables IPv6 on existing data interfaces before setup. Guest IPv6 frames still cross the data bridges; the management bridge explicitly enables IPv6 for bootstrap.
-
-Bridge netfilter settings are applied on every data-link attachment when `br_netfilter` is loaded. If the module is loaded after deployment, its hooks keep their initial settings until another data link attaches. Load it before deployment when the lab requires bridge netfilter hooks to remain disabled from startup.
+The kind sets `net.ipv6.conf.default.disable_ipv6=1` through the container runtime before the launcher runs, so data interfaces start with IPv6 disabled even when they arrive before the launcher. The launcher also disables IPv6 on existing data interfaces and their TAPs. Guest IPv6 frames still cross the tc connections; the management bridge explicitly enables IPv6 for bootstrap.
 
 On AMD64, data NICs are placed behind PCI bridges rather than sharing the default PC's root bus with all other devices. This removes the default layout's limit of 29 total Ethernet interfaces (management plus 28 data ports), so links can use `ether30` and higher without a custom launcher. ARM64 still uses a single PCI bus on the `virt` machine, shared with the disk and the management NIC; the PCI-bridge expansion applies only to AMD64.
 
@@ -91,7 +92,7 @@ Sparse interface numbering also consumes VM resources for the intervening ports;
 
 ### Port speed
 
-Data interfaces report 10 Gbit/s and full duplex by default, matching a container veth. RouterOS needs full-duplex member links for an 802.3ad bond. Each data bridge must also forward LACP frames between the container veth and the QEMU tap so RouterOS and its peer can negotiate the bond.
+Data interfaces report 10 Gbit/s and full duplex by default, matching a container veth. RouterOS needs full-duplex member links for an 802.3ad bond. The tc redirects forward LACP frames between the container veth and the QEMU TAP so RouterOS and its peer can negotiate the bond.
 
 To model the ports of a real device, set `port-speeds`, a [kind-specific config](../nodes.md#kind-specific-config) key. Each entry sets the speed in Mb/s for one data port or an inclusive range: `port` is the RouterOS port number (`2` for `ether2`) or a range such as `2..25`. Ports that are not listed keep 10 Gbit/s. The speed is what RouterOS shows; it does not limit traffic.
 
@@ -103,13 +104,13 @@ topology:
   groups:
     crs317-1g-16s: # 16 x 10G SFP+
       kind: mikrotik_chr
-      image: mikrotik/chr:7.24.5
+      image: chr-tc:local
       port-speeds:
         - port: 2..17
           speed: 10000
     crs518-16xs-2xq: # 16 x 25G SFP28, 2 x 100G QSFP28
       kind: mikrotik_chr
-      image: mikrotik/chr:7.24.5
+      image: chr-tc:local
       port-speeds:
         - port: 2..17
           speed: 25000
@@ -141,7 +142,7 @@ topology:
   nodes:
     r1:
       kind: mikrotik_chr
-      image: mikrotik/chr:7.24.5
+      image: chr-tc:local
       startup-config: r1.rsc
 ```
 
@@ -188,7 +189,7 @@ The kind reads the official image's own environment variables:
 ```yaml
 r1:
   kind: mikrotik_chr
-  image: mikrotik/chr:7.24.5
+  image: chr-tc:local
   env:
     MEM: 1024
     CPUS: 2
@@ -200,7 +201,7 @@ KVM is used when `/dev/kvm` is available. Without it the image's QEMU runs under
 
 Management is transparent: the IPv4 and IPv6 addresses and gateways containerlab gives the node's `eth0` are configured on RouterOS `ether1`, and the container's `eth0` is bridged to the VM's `ether1`. The address in the topology table is the one in the RouterOS configuration.
 
-The image ships busybox only (no `tc`), so where vrnetlab's [transparent management](../vrnetlab.md#management-interface) redirects with tc-mirred, this kind uses a Linux bridge. The container itself has no address on the management network; it reaches RouterOS for bootstrap over IPv6 link-local on that bridge.
+Management retains one Linux bridge for the IPv6 link-local bootstrap channel; tc redirects are used for data connections. The container itself has no global address on the management network. Its bridge-local IPv6 address reaches RouterOS during bootstrap.
 
 The launcher places `ether1` in a native `mgmt` VRF before `main`. RouterOS creates its routing table and connected routes; the launcher adds IPv4 and IPv6 defaults that resolve their gateways in `mgmt`. No source-policy rules or route leaks are added. Data interfaces remain in `main`, so a lab default route does not take management replies away from `ether1`. CHR's `ether1` DHCP client is disabled.
 
