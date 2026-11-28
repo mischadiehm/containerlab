@@ -1,10 +1,15 @@
 # Build the CHR image
 
 For a new RouterOS version, update `base-image.txt` with the version and the
-official multi-platform digest. Review that image's `/start.sh` on both
-architectures before updating `start.sh.sha256` or adapting the hook patch.
-The build checks the original script, applies the patch without fuzz, installs
-`tc`, and checks that the RouterOS disk bytes still match the base.
+official multi-platform digest. The build adds only `iproute2-tc` and its
+package dependencies, and verifies that both `/start.sh` and the RouterOS disk
+bytes still match the base. No startup hook or `/start.sh` patch is needed.
+
+The native `mikrotik_chr` kind mounts its launcher and uses it directly as
+the container entrypoint. It handles QEMU, tc data connections, management
+provisioning and startup-config import. The only additional package needed
+from MikroTik is `iproute2-tc`; their `/start.sh` remains unused by the kind
+and remains available for standalone startup.
 
 Commit the inputs on `md/chr-startup-hooks`. Push a tag named
 `chr-image-<RouterOS-version>-r<revision>` on that commit. The tag triggers the

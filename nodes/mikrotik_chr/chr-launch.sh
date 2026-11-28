@@ -1,11 +1,11 @@
 #!/bin/sh
 # chr-launch.sh: run the OFFICIAL mikrotik/chr image (MikroTik RouterOS Cloud
-# Hosted Router) as a containerlab node, image untouched.
+# Hosted Router) as a containerlab node, guest disk unchanged.
 #
 # The image is MikroTik's own Docker Hub distribution (Alpine + qemu +
 # /diskimage/chr-<ver>.img + /start.sh). This script is bind-mounted into the
-# node by the containerlab `mikrotik_chr` kind. The image must provide tc and
-# startup hooks: it hands off to /start.sh and resumes via 50-containerlab.sh.
+# node by the containerlab `mikrotik_chr` kind and runs directly as the
+# entrypoint. The image needs iproute2-tc; /start.sh is not used or modified.
 #
 # What it does (vrnetlab's mikrotik/routeros launch.py is the model, re-done
 # with the image's own busybox and qemu):
@@ -15,7 +15,7 @@
 #      ether1. The router IS the node's management address: management services
 #      reach it directly through the management bridge
 #   3. data: one tap per container interface, wired pairwise (ethN <-> tapN)
-#      with reciprocal tc redirects via the startup hook. NIC order
+#      with reciprocal tc redirects. NIC order
 #      in the VM follows the eth index, so container ethN is always RouterOS
 #      ether(N+1), even with gaps
 #   4. after boot, over IPv6 link-local on the management bridge (no address is
@@ -71,20 +71,8 @@ READY_FILE=/.chr-launch-ready
 rm -f "$READY_FILE"
 
 if ! command -v tc >/dev/null 2>&1; then
-    echo "chr-launch: image requires iproute2-tc and /start.sh startup hooks" >&2
+    echo "chr-launch: image requires iproute2-tc" >&2
     exit 1
-fi
-if [ "${1:-}" = --chr-startup-hook ]; then
-    shift
-else
-    # The hook mount creates its directory even on an unsupported image.
-    # Require the proposed hook loop before invoking the image's startup.
-    if [ ! -f /etc/chr/start.d/50-containerlab.sh ] ||
-        ! grep -q '^[[:space:]]*for .* in /etc/chr/start\.d/\*\.sh;' /start.sh 2>/dev/null; then
-        echo "chr-launch: image requires /start.sh hooks in /etc/chr/start.d" >&2
-        exit 1
-    fi
-    exec /bin/sh /start.sh "$@"
 fi
 
 # Credentials come from the USERNAME/PASSWORD env the kind sets (no quoting
